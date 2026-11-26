@@ -135,6 +135,118 @@ static bool enet_service(void) {
 
 static inline void report_status() {}
 
+/* bakeoff: per-benchmark core counters.  At each C95_BEGIN / C95_END console line
+ * (guest run95.sh / runmb.sh), snapshot retired insns + cycles (64-bit, AXI
+ * 0x28-0x2B) and the core's HW_TOPDOWN counters (r9999 core.sv / core_l1d_l1i.sv,
+ * 48 bits: write {high half, counter} to 0x25, read that half at 0x2C), and print
+ * the deltas as a PERF line plus Kodiak's PMU / PMU_RAW lines.  A bitstream
+ * without HW_TOPDOWN reads 0 for every PMU counter. */
+static const uint32_t REG_PMU_SEL = 0x25, REG_PMU_DATA = 0x2C;
+static const int N_PMU = 22;
+static const char *const g_pmu_names[N_PMU] = {
+  "cycles", "retired", "allocated", "fe_lat", "fe_bw",
+  "be_rob_full", "be_uq_full", "be_freelist", "be_oldest_first", "be_pending_fault",
+  "be_other", "be_pairing", "not_active", nullptr, nullptr, nullptr,
+  "l1i_acc", "l1i_hit", "l1d_acc", "l1d_hit", "l2_acc", "l2_hit"
+};
+static uint64_t g_perf_snap[2], g_pmu_snap[N_PMU];
+static bool g_perf_have = false;
+
+static uint64_t perf_rd64(uint32_t lo_reg, uint32_t hi_reg) {
+  uint32_t hi = d->read32(hi_reg), lo = d->read32(lo_reg), hi2 = d->read32(hi_reg);
+  if(hi2 != hi) {
+    lo = d->read32(lo_reg);
+  }
+  return (static_cast<uint64_t>(hi2) << 32) | lo;
+}
+
+static uint32_t pmu_half(int i, bool hi) {
+  d->write32(REG_PMU_SEL, static_cast<uint32_t>(i) | (hi ? 0x20u : 0u));
+  /* the select and the value each cross two flop stages: a first read covers them */
+  d->read32(REG_PMU_DATA);
+  return d->read32(REG_PMU_DATA);
+}
+
+static uint64_t pmu_read(int i) {
+  for(;;) {
+    const uint32_t hi0 = pmu_half(i, true);
+    const uint32_t lo = pmu_half(i, false);
+    const uint32_t hi1 = pmu_half(i, true);
+    if(hi0 == hi1) {
+      return (static_cast<uint64_t>(hi1) << 32) | lo;
+    }
+  }
+}
+
+static void pmu_snapshot(uint64_t v[N_PMU]) {
+  for(int i = 0; i < N_PMU; i++) {
+    v[i] = (g_pmu_names[i] != nullptr) ? pmu_read(i) : 0;
+  }
+}
+
+static void perf_mark(const char *line) {
+  const bool begin = strncmp(line, "C95_BEGIN ", 10) == 0;
+  const bool end = strncmp(line, "C95_END ", 8) == 0;
+  if(!begin && !end) {
+    return;
+  }
+  uint64_t v[2], p[N_PMU];
+  v[0] = perf_rd64(0x28, 0x29);
+  v[1] = perf_rd64(0x2A, 0x2B);
+  pmu_snapshot(p);
+  if(begin) {
+    memcpy(g_perf_snap, v, sizeof(v));
+    memcpy(g_pmu_snap, p, sizeof(p));
+    g_perf_have = true;
+    return;
+  }
+  if(!g_perf_have) {
+    return;
+  }
+  uint64_t dv[2], dp[N_PMU];
+  for(int i = 0; i < 2; i++) {
+    dv[i] = v[i] - g_perf_snap[i];
+  }
+  for(int i = 0; i < N_PMU; i++) {
+    dp[i] = p[i] - g_pmu_snap[i];
+  }
+  const char *tag = line + 8;
+  const double ki = dv[0] ? 1000.0 / static_cast<double>(dv[0]) : 0.0;
+  const uint64_t l1im = dp[16] - dp[17], l1dm = dp[18] - dp[19], l2m = dp[20] - dp[21];
+  printf("PERF %s insn=%llu cycles=%llu ipc=%.4f l1i_acc=%llu l1i_miss=%llu l1i_mpki=%.3f "
+         "l1d_acc=%llu l1d_miss=%llu l1d_mpki=%.3f l2_acc=%llu l2_miss=%llu l2_mpki=%.3f\n",
+         tag, (unsigned long long)dv[0], (unsigned long long)dv[1],
+         dv[1] ? static_cast<double>(dv[0]) / static_cast<double>(dv[1]) : 0.0,
+         (unsigned long long)dp[16], (unsigned long long)l1im, l1im * ki,
+         (unsigned long long)dp[18], (unsigned long long)l1dm, l1dm * ki,
+         (unsigned long long)dp[20], (unsigned long long)l2m, l2m * ki);
+  /* Kodiak's (kodiak_arm --pmu) lines, so the two sides compare directly.
+   * slots: 2 per ACTIVE cycle */
+  const double slots = 2.0 * static_cast<double>(dp[0] - dp[12]);
+  if(slots > 0.0) {
+    const uint64_t be = dp[5] + dp[6] + dp[7] + dp[8] + dp[9] + dp[10] + dp[11];
+    printf("PMU %s: cycles=%llu retired=%llu ipc=%.3f | slots: alloc %.1f%% fe_lat %.1f%% fe_bw %.1f%% be %.1f%%"
+           " (rob %.1f%% uq %.1f%% fl %.1f%% other %.1f%%) | not_active %.1f%% of cycles"
+           " | l1i miss %llu l1d miss %llu l2 miss %llu\n",
+           tag, (unsigned long long)dp[0], (unsigned long long)dp[1],
+           dp[0] ? static_cast<double>(dp[1]) / dp[0] : 0.0,
+           100.0 * dp[2] / slots, 100.0 * dp[3] / slots, 100.0 * dp[4] / slots, 100.0 * be / slots,
+           100.0 * dp[5] / slots, 100.0 * dp[6] / slots, 100.0 * dp[7] / slots,
+           100.0 * (dp[8] + dp[9] + dp[10] + dp[11]) / slots,
+           dp[0] ? 100.0 * dp[12] / dp[0] : 0.0,
+           (unsigned long long)l1im, (unsigned long long)l1dm, (unsigned long long)l2m);
+    printf("PMU_RAW C95_BEGIN %s:", tag);
+    for(int i = 0; i < N_PMU; i++) {
+      if(g_pmu_names[i] != nullptr) {
+        printf(" %s=%llu", g_pmu_names[i], (unsigned long long)dp[i]);
+      }
+    }
+    printf("\n");
+  }
+  std::fflush(nullptr);
+  g_perf_have = false;
+}
+
 static inline bool read_char_fifo() {
   int v = d->read32(0x3a) & 255;
   int wptr =v&0xf, rptr = (v>>4)&0xf;
@@ -162,6 +274,18 @@ static inline bool read_char_fifo() {
   printf("%c", c==0 ? '\n' : c);
   mon_console_out(cc);
   std::fflush(nullptr);
+  {
+    static char lb[128];
+    static size_t ln = 0;
+    if(cc == '\n') {
+      lb[ln] = '\0';
+      perf_mark(lb);
+      ln = 0;
+    }
+    else if((cc != '\r') && (ln < sizeof(lb) - 1)) {
+      lb[ln++] = static_cast<char>(cc);
+    }
+  }
   /* Auto-quit at end-of-run so the guest can be looped unattended: the go/spec
    * harness prints "fpga_done" and the kernel prints "reboot: Power down".
    * Rolling tail buffer -> strstr for either sentinel, then clean exit (atexit
