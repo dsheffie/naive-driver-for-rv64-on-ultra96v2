@@ -185,8 +185,12 @@ static void pmu_snapshot(uint64_t v[N_PMU]) {
 }
 
 static void perf_mark(const char *line) {
-  const bool begin = strncmp(line, "C95_BEGIN ", 10) == 0;
-  const bool end = strncmp(line, "C95_END ", 8) == 0;
+  /* anywhere in the line: a marker can land after a prompt with no newline
+   * (IRIX "IRIS console login: " when the first benchmark starts) */
+  const char *b = strstr(line, "C95_BEGIN ");
+  const char *e = strstr(line, "C95_END ");
+  const bool begin = b != nullptr;
+  const bool end = !begin && (e != nullptr);
   if(!begin && !end) {
     return;
   }
@@ -210,7 +214,7 @@ static void perf_mark(const char *line) {
   for(int i = 0; i < N_PMU; i++) {
     dp[i] = p[i] - g_pmu_snap[i];
   }
-  const char *tag = line + 8;
+  const char *tag = e + 8;
   const double ki = dv[0] ? 1000.0 / static_cast<double>(dv[0]) : 0.0;
   const uint64_t l1im = dp[16] - dp[17], l1dm = dp[18] - dp[19], l2m = dp[20] - dp[21];
   printf("PERF %s insn=%llu cycles=%llu ipc=%.4f l1i_acc=%llu l1i_miss=%llu l1i_mpki=%.3f "
