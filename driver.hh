@@ -21,6 +21,8 @@ class Driver
     
  public:
   Driver(uintptr_t paddr);
+  /* registers already mapped by the caller (AWS F2: the OCL BAR) */
+  Driver(volatile uint32_t *regs);
   uint32_t read32(int port);
   void write32(int port, uint32_t value);
   volatile uint32_t *get_ptr(int port);

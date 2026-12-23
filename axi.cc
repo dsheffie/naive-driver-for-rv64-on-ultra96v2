@@ -31,6 +31,9 @@
 
 #include "helper.hh"
 #include "driver.hh"
+#ifdef HENRY_F2
+#include "f2_pci.hh"
+#endif
 #include "mon.hh"
 #include "helper.hh"
 #include "saveState.hh"
@@ -633,6 +636,26 @@ int main(int argc, char *argv[]) {
   }
 
   initCapstone();
+#ifdef HENRY_F2
+  /* AWS F2: registers = OCL (BAR0), DRAM = card DDR through PCIS (BAR4) at offset 0 */
+  {
+    std::string bdf = f2_find_bdf();
+    if(bdf.empty()) {
+      fprintf(stderr, "mips-f2: no henry CL (pci %04x:%04x) -- load the AFI first (fpga-load-local-image)\n",
+              F2_VENDOR, F2_DEVICE);
+      exit(-1);
+    }
+    printf("henry CL at pci %s\n", bdf.c_str());
+    void *ocl = f2_map(bdf, "resource0", 1UL << 16);
+    vaddr = f2_map(bdf, "resource4_wc", memsize);
+    if((ocl == nullptr) or (vaddr == nullptr)) {
+      exit(-1);
+    }
+    phys_addr = 0;
+    d = new Driver(reinterpret_cast<volatile uint32_t*>(ocl));
+    assert(d->read32(8) == 0x7370696d);
+  }
+#else
   fd = open("/dev/rv64core_fpga", O_RDWR | O_SYNC);
   assert(fd != -1);  
   if (ioctl(fd, 0, &phys_addr) < 0) {
@@ -660,6 +683,7 @@ int main(int argc, char *argv[]) {
 	       fd,
 	       phys_addr);
   assert(vaddr != MAP_FAILED);
+#endif
   c_addr = reinterpret_cast<uint8_t*>(vaddr);
 
   printf("mmap'd phys memory\n");

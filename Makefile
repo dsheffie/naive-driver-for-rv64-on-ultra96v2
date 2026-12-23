@@ -5,6 +5,13 @@ OPT = -O3 -g
 CXXFLAGS = -std=c++11 -g $(OPT) -pthread
 DEP = $(OBJ:.o=.d)
 LIBS = -lboost_program_options -lcapstone -pthread
+# `make F2=1` -> mips-f2, the AWS F2 host build: registers through the CL's OCL BAR,
+# DRAM through PCIS (f2_pci.hh), no kernel module.  Run as root on an F2 instance
+# after fpga-load-local-image.  `make clean` between the two builds.
+ifneq ($(F2),)
+CXXFLAGS += -DHENRY_F2
+EXE = mips-f2
+endif
 # the Newport window (--newport-display) needs Xlib; without it mips-axi is headless only
 ifneq ($(wildcard /usr/include/X11/Xlib.h),)
 CXXFLAGS += -DNEWPORT_X11

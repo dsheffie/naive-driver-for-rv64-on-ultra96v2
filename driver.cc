@@ -28,6 +28,10 @@ Driver::Driver(uintptr_t paddr)
   }
   
   
+Driver::Driver(volatile uint32_t *regs) :
+  vaddr(reinterpret_cast<uintptr_t>(regs)), paddr(0), ptr32(regs) {
+}
+
 uint32_t Driver::read32(int port) {
   return ptr32[port];
 }
